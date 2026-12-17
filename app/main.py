@@ -41,6 +41,10 @@ def create_app(store: DataStore | None = None) -> FastAPI:
             ),
         )
 
+    @app.get("/")
+    def root() -> dict[str, str]:
+        return {"status": "ok", "tools": "/tools", "docs": "/docs"}
+
     @app.get("/tools")
     def list_tools() -> dict[str, object]:
         return {
