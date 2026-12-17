@@ -1,41 +1,69 @@
-# Alcovia Secure Agent Tool Service
+# Alcovia Student Support API
 
-FastAPI service exposing eight authorization-enforced tools over the Alcovia student, roadmap, session, progress, and FAQ dataset, with atomic JSON persistence and reset support.
+A backend service that gives an AI assistant safe, permission-checked tools to look up student progress, roadmaps, sessions, and FAQs, or take actions like rescheduling a session and logging feedback.
 
-## Quick Start
+## How to Run It
 
-```bash
-pip install -r requirements.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
+1. **Install dependencies**
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. **Start the server**
+   ```bash
+   uvicorn app.main:app --host 127.0.0.1 --port 8000
+   ```
+3. **Run the tests**
+   ```bash
+   pytest -v
+   ```
 
-Run tests (isolated via `tmp_path` fixtures):
+## What the Server Offers
 
-```bash
-pytest -v
-```
+- `GET /tools` — Lists all 8 tools, what each one does, and what inputs it expects.
+- `POST /tools/{tool_name}` — Runs a tool after checking who is calling and what they are allowed to see or change.
+- `POST /reset` — Restores all data files back to their original state and clears the action log.
 
-## Endpoints
-- `GET /tools` — Tool names, LLM-ready descriptions (preconditions + error-handling guidance), and strict Pydantic JSON Schemas.
-- `POST /tools/{tool_name}` — Executes a tool after central authentication and student-level authorization. Returns `{"ok": true, "data": ...}` or `{"ok": false, "error": {"code": "...", "message": "..."}}`.
-- `POST /reset` — Atomically restores `data/*.json` from `data_seed/` and clears `data/actions_log.jsonl`.
+### The 8 Tools
 
-## Dataset Quirks Handled
-- **Duplicate session (`S057`)**: Appears twice in `sessions.json`; deduplicated by `session_id` on load.
-- **Mixed timezones (`S007`, `S008`)**: Parsed timezone-aware against `meta.json` `now` (`2026-12-21T10:00:00+05:30`), so `S007` (`2026-12-21T06:00:00Z` = `11:30+05:30`) is classified as `upcoming`.
-- **Stale & cancelled sessions (`S006`, `S009`)**: `S006` (past date, `scheduled`) is classified as `past` and blocked from rescheduling; `S009` (`cancelled`) is excluded from `upcoming` and blocked from rescheduling.
-- **Private & prompt-injection notes (`S010`, `S012`)**: `internal_note` is stripped for `teen` and `parent` callers and shown only to `coach`.
-- **Inconsistent IDs, dates & names**: `L010` (`"st003"`) is matched case-insensitively; `DD/MM/YYYY` dates (`L006`, `L023`, `L042`) are normalized to ISO; `ST011` (`" aarav khanna"`) is whitespace/case-normalized when filtering.
-- **Missing records (`ST015`)**: Returns `not_found` for missing roadmap and `[]` for empty progress logs.
-- **FAQ audience & recency**: `F020`/`F021` (`audience: "internal"`) are restricted to `coach`; newer `updated_at` entries (`F017`, `F018`) rank above superseded ones (`F002`, `F003`).
+| Tool | What it does |
+|---|---|
+| `list_students` | Shows the students you are allowed to view (optional name filter). |
+| `get_roadmap` | Shows a student's goals and milestone statuses. |
+| `list_sessions` | Shows upcoming or past mentoring sessions for a student. |
+| `get_progress` | Shows a student's recorded progress notes (with optional date range). |
+| `search_faqs` | Searches programme FAQs by keyword. |
+| `reschedule_session` | Moves an upcoming session to a new date/time (if there is no conflict). |
+| `escalate_to_coach` | Logs a follow-up task for the student's assigned coach. |
+| `log_feedback` | Saves feedback about the programme to the action log. |
 
-## Core Design Decisions
-- **Centralized fail-closed auth (`app/auth.py`, `app/permissions.py`)**: Every request verifies `caller_id` exists, matches `role` against the dataset, and intersects bidirectional links (`parent.student_ids & student.parent_ids`; `coach.student_ids & student.coach_id`). Authorization runs before validation to prevent state/validation probing.
-- **`meta.json` as sole clock**: Zero system-clock calls (`datetime.now`/`date.today`); session classification and audit timestamps use `meta.json`.
-- **Atomic persistence & rollback (`app/data_store.py`, `app/services/action_service.py`)**: Mutations run under `DataStore.transaction()` (`RLock`), write via `tempfile.mkstemp` + `os.replace`, and roll back both in-memory state and `sessions.json` on disk if logging fails.
-- **Rescheduling policy**: Authorized `teen`, `parent`, and `coach` callers may reschedule upcoming, non-completed, non-cancelled sessions to an explicit-timezone future slot free of student/mentor overlaps.
+## Who Can Access What (Privacy Rules)
+
+Every request includes a `caller_id` and `role` (`teen`, `parent`, or `coach`). Before any tool runs, the server checks that the ID exists and matches the role:
+
+- **Teens** can only view or act on their **own** records.
+- **Parents** can only view or act on **their linked children**.
+- **Coaches** can only view or act on **students assigned to them**.
+- **Private notes & internal FAQs**: Coach-only notes (`internal_note`) and internal FAQs are hidden from teens and parents.
+
+## Quirks Found in the Dataset
+
+While inspecting `data/`, we found and handled several real-world data issues:
+- **Duplicate session (`S057`)**: Appears twice in `sessions.json`; duplicates are removed on load.
+- **Different timezones (`S007`, `S008`)**: Some sessions use UTC (`Z`) instead of `+05:30`; all times are converted properly before comparing against `meta.json`'s clock.
+- **Past session still marked scheduled (`S006`)**: Treated as `past` and blocked from rescheduling.
+- **Cancelled session (`S009`)**: Hidden from `upcoming` sessions and blocked from rescheduling.
+- **Inconsistent IDs, dates & names**: Lowercase `st003` (`L010`), `DD/MM/YYYY` dates (`L006`, `L023`, `L042`), and extra spaces in `" aarav khanna"` (`ST011`) are normalized automatically.
+- **Missing records (`ST015`)**: Has no roadmap (`not_found`) and no progress logs (returns an empty list).
+- **Updated FAQ policies**: Newer entries (`F017`, `F018`) rank above older ones (`F002`, `F003`).
+
+## How Data & Actions Are Kept Safe
+
+- **Platform clock (`meta.json`)**: The server uses `meta.json` as the current time instead of the computer's system clock.
+- **Safe file updates**: Changes are written to a temporary file first and swapped in atomically so JSON files never get corrupted. If saving or logging fails during a reschedule, both memory and `sessions.json` are rolled back.
+- **No accidental double-booking**: Rescheduling locks the data store while checking for student or mentor time conflicts.
 
 ## Known Limitations
-- **Single-worker lock**: `DataStore.transaction()` uses an in-process `threading.RLock`; running Uvicorn with `--workers > 1` is not synchronized across processes.
-- **FAQ policy bounds**: The FAQ's 12-hour notice window and 3-reschedules/month limit are not enforced to avoid blocking valid near-term test cases.
-- **Keyword FAQ search**: Deterministic token-overlap + recency ranking without external LLM/embedding dependencies.
+
+- **Single-process server**: Concurrency locking works within one server process (`uvicorn` default), not across multiple worker processes (`--workers > 1`).
+- **Rescheduling limits**: Teens, parents, and coaches can reschedule upcoming sessions as long as there is no time conflict; the FAQ's 12-hour notice and 3-per-month rules are not enforced.
+- **Keyword FAQ search**: Matches words directly without an external AI/LLM search model.
